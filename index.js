@@ -2,13 +2,71 @@ const express = require('express');
 const cors = require('cors');
 
 require('dotenv').config();
+const jwt = require('jsonwebtoken'); // token
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 const app = express();
 const port = process.env.PORT || 5000;
 
+// from firebase
+const admin = require('firebase-admin');
+
+const serviceAccount = require('./smart-deals-firebase-admin-key.json');
+
+admin.initializeApp({
+  credential: admin.credential.cert(serviceAccount),
+});
+
 // middleware
 app.use(cors());
 app.use(express.json());
+
+const logger = (req, res, next) => {
+  console.log('logging information');
+  next();
+};
+
+const verifyFireBaseToken = async (req, res, next) => {
+  console.log('in the verify middleware', req.headers.authorization);
+  if (!req.headers.authorization) {
+    return res.status(401).send({ message: 'unauthorized access' });
+  }
+  const token = req.headers.authorization.split(' ')[1];
+  if (!token) {
+    return res.status(401).send({ message: 'unauthorized access' });
+  }
+  // verify id token
+
+  try {
+    const userInfo = await admin.auth().verifyIdToken(token);
+    req.token_email = userInfo.email;
+    console.log('after token validation', userInfo);
+  } catch {
+    return res.status(401).send({ message: 'unauthorized access' });
+  }
+  next();
+};
+
+const verifyJWTToken = (req, res, next) => {
+  // console.log('in middleware', req.headers);
+  const authorization = req.headers.authorization;
+  if (!authorization) {
+    return res.status(401).send({ message: 'unauthorized access' });
+  }
+  const token = authorization.split(' ')[1];
+  if (!token) {
+    return res.status(401).send({ message: 'unauthorized access' });
+  }
+
+  jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
+    if (err) {
+      return res.status(401).send({ message: 'unauthorized access' });
+    }
+    // put it in th right place
+    console.log('after decoded', decoded);
+    req.token_email = decoded.email;
+    next();
+  });
+};
 
 // const uri =
 //   'mongodb+srv://smartDBuser:XVKUWfi784J1Vx3u@graphcodeit.1bzo799.mongodb.net/?appName=graphcodeit';
@@ -35,10 +93,17 @@ async function run() {
 
     const db = client.db('smart_db');
     const productsCollection = db.collection('products');
-
     const bidsCollection = db.collection('bids');
-
     const usersCollection = db.collection('users');
+
+    // jwt related apis
+    app.post('/getToken', (req, res) => {
+      const loggedUser = req.body;
+      const token = jwt.sign(loggedUser, process.env.JWT_SECRET, {
+        expiresIn: '1h',
+      });
+      res.send({ token: token });
+    });
 
     //🍁 post --> Users API
     app.post('/users', async (req, res) => {
@@ -122,26 +187,53 @@ async function run() {
       res.send(result);
     });
 
-    // 🌀bids related apis
-    app.get('/bids', async (req, res) => {
+    // 🌀⚡bids related apis with JWT token verify ---> system 2
+    app.get('/bids', verifyJWTToken, async (req, res) => {
+      // console.log('headers', req.headers);
       const email = req.query.email;
       const query = {};
+
       if (email) {
         query.buyer_email = email;
+      }
+      // verify user have access to see this data
+      if (email !== req.token_email) {
+        return res.status(403).send({ message: 'forbidden access' });
       }
       const cursor = bidsCollection.find(query);
       const result = await cursor.toArray();
       res.send(result);
     });
 
+    // // 🌀bids related apis with firebase token verify ---> system 1
+    // app.get('/bids', logger, verifyFireBaseToken, async (req, res) => {
+    //   console.log('headers', req.headers);
+    //   const email = req.query.email;
+    //   const query = {};
+
+    //   if (email) {
+    //     if (email !== req.token_email) {
+    //       return res.status(403).send({ message: 'forbidden access' });
+    //     }
+    //     query.buyer_email = email;
+    //   }
+    //   const cursor = bidsCollection.find(query);
+    //   const result = await cursor.toArray();
+    //   res.send(result);
+    // });
+
     // 🌀💥bids/products--after bids apis
-    app.get('/products/bids/:productId', async (req, res) => {
-      const productId = req.params.productId;
-      const query = { product: productId };
-      const cursor = bidsCollection.find(query).sort({ bid_price: -1 });
-      const result = await cursor.toArray();
-      res.send(result);
-    });
+    app.get(
+      '/products/bids/:productId',
+      verifyFireBaseToken,
+      async (req, res) => {
+        const productId = req.params.productId;
+        const query = { product: productId };
+        const cursor = bidsCollection.find(query).sort({ bid_price: -1 });
+        const result = await cursor.toArray();
+        res.send(result);
+      }
+    );
 
     // 🌀💥bids/products--after my bids apis
     app.get('/bids', async (req, res) => {
